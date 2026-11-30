@@ -1,6 +1,3 @@
-
-RobotDog/kinematics.js
-
 let legAngles = { hl: 90, hr: 90, ll: 90, lr: 90 };
 let legOffsets = { hl: 0, hr: 0, ll: 0, lr: 11 };
 

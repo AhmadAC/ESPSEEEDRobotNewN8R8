@@ -1,6 +1,3 @@
-
-main/sensor_monitor.cpp
-
 #include "sensor_monitor.h"
 #include "servo_controller.h"
 #include "audio_player.h"
