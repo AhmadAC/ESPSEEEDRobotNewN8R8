@@ -1,6 +1,7 @@
 let sensorEnabled = false;
 let isObstacleTripped = false;
 let telemetryPollTimer = null;
+let lastOorLogMs = 0;
 
 function initSensorStorage() {
   sensorEnabled = false;
@@ -46,13 +47,30 @@ function updateSensorState(enabled) {
     btn.style.background = sensorEnabled ? "#10b981" : "#475569";
   }
 
-  if (tagEl && !sensorEnabled) {
+  if (tagEl && !sensorEnabled && !isConnected) {
     tagEl.innerText = "STANDBY";
     tagEl.style.color = "rgba(255,255,255,0.5)";
   }
 
   if (!sensorEnabled) {
     isObstacleTripped = false;
+  }
+}
+
+function resetSensorUIOnDisconnect() {
+  sensorEnabled = false;
+  isObstacleTripped = false;
+  updateSensorState(false);
+
+  const distEl = document.getElementById("sens-live-dist");
+  const tagEl = document.getElementById("sens-source-tag");
+  if (distEl) {
+    distEl.innerText = "--";
+    distEl.style.color = "rgba(255,255,255,0.4)";
+  }
+  if (tagEl) {
+    tagEl.innerText = "STANDBY";
+    tagEl.style.color = "rgba(255,255,255,0.5)";
   }
 }
 
@@ -64,9 +82,9 @@ function updateDistanceUI(distVal, thVal, sourceLabel = "BLE") {
   const numTh = parseFloat(thVal) || 20.0;
 
   if (tagEl) {
-    if (sensorEnabled) {
-      tagEl.innerText = sourceLabel;
-      tagEl.style.color = sourceLabel === "BLE" ? "#38bdf8" : "#10b981";
+    if (isConnected) {
+      tagEl.innerText = sensorEnabled ? sourceLabel : `${sourceLabel} (MON)`;
+      tagEl.style.color = sensorEnabled ? "#10b981" : "#38bdf8";
     } else {
       tagEl.innerText = "STANDBY";
       tagEl.style.color = "rgba(255,255,255,0.5)";
@@ -100,8 +118,12 @@ function updateDistanceUI(distVal, thVal, sourceLabel = "BLE") {
     }
   } else {
     if (distEl) {
-      distEl.innerText = "--";
-      distEl.style.color = "rgba(255,255,255,0.4)";
+      distEl.innerText = isConnected ? "No Echo" : "--";
+      distEl.style.color = isConnected ? "#f59e0b" : "rgba(255,255,255,0.4)";
+    }
+    if (isConnected && (Date.now() - lastOorLogMs > 15000)) {
+      lastOorLogMs = Date.now();
+      appendLog("Sensor", `ESP32 reported dist=${distVal} (out of range >400cm or check Trig/Echo pins)`);
     }
   }
 }
@@ -209,7 +231,10 @@ function startActivePolling() {
   telemetryPollTimer = setInterval(async () => {
     if (!isConnected) return;
     await sendCommand("status");
-  }, 2000);
+    if (Date.now() - lastSensorRxMs > 1800 && typeof readSensorCharacteristic === "function") {
+      await readSensorCharacteristic();
+    }
+  }, 1500);
 }
 
 function stopTelemetryTimers() {

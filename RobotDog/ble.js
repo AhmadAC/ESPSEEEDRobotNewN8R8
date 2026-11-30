@@ -6,13 +6,18 @@ let isConnected = false;
 let isConnecting = false;
 let bleBackend = null;
 let nativeDeviceId = null;
+let nativeListenersRegistered = false;
 let webDevice = null;
 let webServer = null;
 let webTxChar = null;
+let webRxNotifyChar = null;
 
 let rxCount = 0;
 let txCount = 0;
 let rawLogLines = [];
+let rxLineBuffer = "";
+let lastSensorRxMs = 0;
+let isReadingSensor = false;
 let cmdQueue = [];
 let isProcessingQueue = false;
 let toastTimeout = null;
@@ -49,11 +54,11 @@ function showToast(msg, type = "info") {
 }
 
 function getBleBackend() {
-  if (window.BluetoothLe) return { type: "capacitor", ble: window.BluetoothLe };
-  if (window.parent?.BluetoothLe) return { type: "capacitor", ble: window.parent.BluetoothLe };
-  if (window.Capacitor?.Plugins?.BluetoothLe) return { type: "capacitor", ble: window.Capacitor.Plugins.BluetoothLe };
-  if (window.parent?.Capacitor?.Plugins?.BluetoothLe) return { type: "capacitor", ble: window.parent.Capacitor.Plugins.BluetoothLe };
-  if (navigator.bluetooth) return { type: "web-bluetooth" };
+  if (window.BluetoothLe) return { type: "capacitor", ble: window.BluetoothLe, owner: window };
+  if (window.parent?.BluetoothLe) return { type: "capacitor", ble: window.parent.BluetoothLe, owner: window.parent };
+  if (window.Capacitor?.Plugins?.BluetoothLe) return { type: "capacitor", ble: window.Capacitor.Plugins.BluetoothLe, owner: window };
+  if (window.parent?.Capacitor?.Plugins?.BluetoothLe) return { type: "capacitor", ble: window.parent.Capacitor.Plugins.BluetoothLe, owner: window.parent };
+  if (navigator.bluetooth) return { type: "web-bluetooth", owner: window };
   return null;
 }
 
@@ -109,11 +114,14 @@ async function connectDevice() {
       await Ble.connect({ deviceId: nativeDeviceId });
       await new Promise(r => setTimeout(r, 600));
 
-      if (Ble.addListener) {
+      if (Ble.addListener && !nativeListenersRegistered) {
+        nativeListenersRegistered = true;
         try {
-          await Ble.addListener("disconnected", () => {
-            appendLog("BLE", "Received disconnect event from native layer.");
-            onDisconnectedCleanup();
+          await Ble.addListener("disconnected", (info) => {
+            if (!info || !info.deviceId || info.deviceId === nativeDeviceId) {
+              appendLog("BLE", "Received disconnect event from native layer.");
+              onDisconnectedCleanup();
+            }
           });
           await Ble.addListener("notification", (result) => {
             if (result) {
@@ -158,13 +166,15 @@ async function connectDevice() {
       webTxChar = await service.getCharacteristic(UART_RX_CHAR_UUID);
 
       try {
-        const rxNotifyChar = await service.getCharacteristic(UART_TX_CHAR_UUID);
-        await rxNotifyChar.startNotifications();
-        rxNotifyChar.addEventListener("characteristicvaluechanged", (e) => {
+        webRxNotifyChar = await service.getCharacteristic(UART_TX_CHAR_UUID);
+        await webRxNotifyChar.startNotifications();
+        webRxNotifyChar.addEventListener("characteristicvaluechanged", (e) => {
           const decoded = universalBleDecode(e.target.value);
           if (decoded) handleIncomingBleData(decoded, "WEB-BLE");
         });
-      } catch (notifErr) {}
+      } catch (notifErr) {
+        appendLog("BLE Warn", `Web notify setup: ${notifErr.message || notifErr}`);
+      }
 
       onConnectedSuccess(webDevice.name || "ESP32-Robot");
     }
@@ -183,6 +193,13 @@ async function disconnectDevice() {
   const backend = getBleBackend();
   try {
     if (backend && backend.type === "capacitor" && nativeDeviceId) {
+      try {
+        await backend.ble.stopNotifications({
+          deviceId: nativeDeviceId,
+          service: UART_SERVICE_UUID,
+          characteristic: UART_TX_CHAR_UUID
+        });
+      } catch (e) {}
       await backend.ble.disconnect({ deviceId: nativeDeviceId });
     } else if (webDevice?.gatt?.connected) {
       await webDevice.gatt.disconnect();
@@ -194,10 +211,17 @@ async function disconnectDevice() {
 function onConnectedSuccess(name) {
   isConnected = true;
   isConnecting = false;
+  rxLineBuffer = "";
+  lastSensorRxMs = 0;
   document.getElementById("device-name").innerText = name;
   setUiState("Connected", "#10b981", "Disconnect");
   appendLog("BLE", `Connected to ${name}. Telemetry active.`);
   showToast(`Connected to ${name}`, "success");
+
+  // Perform an immediate GATT characteristic read as baseline, then request full status
+  setTimeout(() => {
+    readSensorCharacteristic();
+  }, 350);
 
   // Allow 1000ms for CoreBluetooth descriptor negotiation before issuing first commands
   setTimeout(() => {
@@ -217,11 +241,53 @@ function onDisconnectedCleanup() {
   webDevice = null;
   webServer = null;
   webTxChar = null;
+  webRxNotifyChar = null;
+  rxLineBuffer = "";
+  lastSensorRxMs = 0;
+  isReadingSensor = false;
+  cmdQueue = [];
+  isProcessingQueue = false;
   document.getElementById("device-name").innerText = "None Connected";
   setUiState("Disconnected", "#f43f5e", "Connect BLE");
   appendLog("BLE", "Device disconnected.");
 
+  if (typeof resetSensorUIOnDisconnect === "function") {
+    resetSensorUIOnDisconnect();
+  }
   stopTelemetryTimers();
+}
+
+async function readSensorCharacteristic() {
+  if (!isConnected || isConnecting || isReadingSensor) return;
+  const backend = getBleBackend();
+  if (!backend) return;
+
+  isReadingSensor = true;
+  try {
+    if (backend.type === "capacitor" && nativeDeviceId && backend.ble.read) {
+      const res = await backend.ble.read({
+        deviceId: nativeDeviceId,
+        service: UART_SERVICE_UUID,
+        characteristic: UART_TX_CHAR_UUID
+      });
+      if (res) {
+        const decoded = universalBleDecode(res.value !== undefined ? res.value : res);
+        if (decoded) {
+          handleIncomingBleData(decoded.endsWith("\n") ? decoded : (decoded + "\n"), "READ");
+        }
+      }
+    } else if (webRxNotifyChar && webRxNotifyChar.readValue) {
+      const val = await webRxNotifyChar.readValue();
+      const decoded = universalBleDecode(val);
+      if (decoded) {
+        handleIncomingBleData(decoded.endsWith("\n") ? decoded : (decoded + "\n"), "READ");
+      }
+    }
+  } catch (e) {
+    // Ignore transient read errors while notifications are active
+  } finally {
+    isReadingSensor = false;
+  }
 }
 
 async function sendCommand(commandText) {
@@ -239,17 +305,27 @@ async function sendCommand(commandText) {
   isProcessingQueue = false;
 }
 
-function textToHexBytes(str) {
+function textToHexBytes(str, spaced = true) {
   let hex = "";
   for (let i = 0; i < str.length; i++) {
     let h = str.charCodeAt(i).toString(16);
-    hex += (h.length === 1 ? "0" + h : h) + " ";
+    hex += (h.length === 1 ? "0" + h : h) + (spaced ? " " : "");
   }
   return hex.trim();
 }
 
 function textToBase64(str) {
   try { return btoa(str); } catch (e) { return ""; }
+}
+
+function buildOwnerDataView(ownerWin, uint8) {
+  const OwnerBuffer = (ownerWin && ownerWin.ArrayBuffer) ? ownerWin.ArrayBuffer : ArrayBuffer;
+  const OwnerUint8 = (ownerWin && ownerWin.Uint8Array) ? ownerWin.Uint8Array : Uint8Array;
+  const OwnerDV = (ownerWin && ownerWin.DataView) ? ownerWin.DataView : DataView;
+
+  const buf = new OwnerBuffer(uint8.byteLength);
+  new OwnerUint8(buf).set(uint8);
+  return new OwnerDV(buf);
 }
 
 async function executeSendCommand(commandText) {
@@ -265,13 +341,14 @@ async function executeSendCommand(commandText) {
     if (backend && backend.type === "capacitor" && nativeDeviceId) {
       const Ble = backend.ble;
       const uint8 = new TextEncoder().encode(payload);
-      const dataViewPayload = new DataView(uint8.buffer, uint8.byteOffset, uint8.byteLength);
-      const hexPayload = textToHexBytes(payload);
+      const dataViewPayload = buildOwnerDataView(backend.owner, uint8);
+      const hexPayloadSpaced = textToHexBytes(payload, true);
+      const hexPayloadCompact = textToHexBytes(payload, false);
       const b64Payload = textToBase64(payload);
 
       let writeSuccess = false;
 
-      // 1. Try standard DataView required by modern @capacitor-community/bluetooth-le
+      // 1. Try DataView constructed in the plugin's realm (required by @capacitor-community/bluetooth-le)
       if (Ble.writeWithoutResponse) {
         try {
           await Ble.writeWithoutResponse({
@@ -284,17 +361,29 @@ async function executeSendCommand(commandText) {
         } catch (e1) {}
       }
 
-      // 2. Fall back to hex-encoded string format
+      // 2. Fall back to hex-encoded string formats
       if (!writeSuccess && Ble.writeWithoutResponse) {
         try {
           await Ble.writeWithoutResponse({
             deviceId: nativeDeviceId,
             service: UART_SERVICE_UUID,
             characteristic: UART_RX_CHAR_UUID,
-            value: hexPayload
+            value: hexPayloadSpaced
           });
           writeSuccess = true;
         } catch (e2) {}
+      }
+
+      if (!writeSuccess && Ble.writeWithoutResponse) {
+        try {
+          await Ble.writeWithoutResponse({
+            deviceId: nativeDeviceId,
+            service: UART_SERVICE_UUID,
+            characteristic: UART_RX_CHAR_UUID,
+            value: hexPayloadCompact
+          });
+          writeSuccess = true;
+        } catch (e2b) {}
       }
 
       // 3. Fall back to standard write with DataView
@@ -362,9 +451,19 @@ function universalBleDecode(val) {
 
   if (typeof val === "object" && val !== null) {
     try {
-      const buf = val.buffer ? val.buffer : val;
-      if (buf instanceof ArrayBuffer || ArrayBuffer.isView(val)) {
-        return new TextDecoder().decode(val);
+      const tag = Object.prototype.toString.call(val);
+      if (ArrayBuffer.isView(val)) {
+        const bytes = new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+        return new TextDecoder().decode(bytes);
+      }
+      if (tag === "[object ArrayBuffer]" || val instanceof ArrayBuffer) {
+        return new TextDecoder().decode(new Uint8Array(val));
+      }
+      if (Array.isArray(val)) {
+        return new TextDecoder().decode(new Uint8Array(val));
+      }
+      if (Array.isArray(val.data)) {
+        return new TextDecoder().decode(new Uint8Array(val.data));
       }
     } catch (e) {}
   }
@@ -416,8 +515,15 @@ function handleIncomingBleData(rawText, sourceTag = "BLE") {
   rxCount++;
   updateCounterDisplay();
 
-  const lines = rawText.split("\n");
-  lines.forEach(line => {
+  rxLineBuffer += String(rawText).replace(/\r/g, "");
+  if (rxLineBuffer.length > 2048) {
+    rxLineBuffer = rxLineBuffer.slice(-512);
+  }
+
+  const parts = rxLineBuffer.split("\n");
+  rxLineBuffer = parts.pop() || "";
+
+  parts.forEach(line => {
     let text = line.trim();
     if (!text) return;
 
@@ -426,11 +532,12 @@ function handleIncomingBleData(rawText, sourceTag = "BLE") {
     }
 
     if (text.startsWith("SENS:")) {
-      const parts = text.substring(5).split(",");
-      if (parts.length >= 3) {
-        const dist = parseFloat(parts[0]);
-        const en = (parts[1] === "1");
-        const th = parseInt(parts[2], 10);
+      const fields = text.substring(5).split(",");
+      if (fields.length >= 3) {
+        const dist = parseFloat(fields[0]);
+        const en = (fields[1] === "1");
+        const th = parseInt(fields[2], 10);
+        lastSensorRxMs = Date.now();
         updateSensorState(en);
         updateDistanceUI(dist, th, sourceTag);
       }
@@ -438,9 +545,9 @@ function handleIncomingBleData(rawText, sourceTag = "BLE") {
     }
 
     if (text.startsWith("ANG:")) {
-      const parts = text.substring(4).split(",");
-      if (parts.length >= 4 && !isOffsetMode) {
-        applyReceivedAngles(parseInt(parts[0], 10), parseInt(parts[1], 10), parseInt(parts[2], 10), parseInt(parts[3], 10));
+      const fields = text.substring(4).split(",");
+      if (fields.length >= 4 && !isOffsetMode) {
+        applyReceivedAngles(parseInt(fields[0], 10), parseInt(fields[1], 10), parseInt(fields[2], 10), parseInt(fields[3], 10));
       }
       return;
     }
@@ -470,6 +577,7 @@ function handleIncomingBleData(rawText, sourceTag = "BLE") {
         const distVal = parseFloat(mDist[1]);
         const sliderTh = parseInt(document.getElementById("sens-dist-slider")?.value, 10);
         const thVal = mTh ? parseInt(mTh[1], 10) : (!isNaN(sliderTh) ? sliderTh : 20);
+        lastSensorRxMs = Date.now();
         updateDistanceUI(distVal, thVal, sourceTag);
       }
     }

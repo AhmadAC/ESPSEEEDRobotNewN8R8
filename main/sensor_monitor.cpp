@@ -48,6 +48,12 @@ static void IRAM_ATTR echo_isr_handler(void *arg) {
         s_echo_start_us = now;
         s_echo_rising_seen = true;
     } else if (level == 0 && s_echo_rising_seen) {
+        int64_t pulse_us = now - s_echo_start_us;
+        if (pulse_us < 40) {
+            // Ignore sub-40us edge bounce glitches and continue waiting for real echo
+            s_echo_rising_seen = false;
+            return;
+        }
         s_echo_end_us = now;
         s_echo_waiting = false;
         BaseType_t hp_woken = pdFALSE;
@@ -131,8 +137,8 @@ static void configure_sensor_gpios() {
 }
 
 static float read_ultrasonic_distance() {
-    // Allow any lingering echo pulse to settle before triggering
-    for (int w = 0; w < 15 && gpio_get_level((gpio_num_t)current_echo_pin) != 0; w++) {
+    // Allow any lingering echo timeout pulse to settle before triggering
+    for (int w = 0; w < 25 && gpio_get_level((gpio_num_t)current_echo_pin) != 0; w++) {
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 
@@ -146,7 +152,7 @@ static float read_ultrasonic_distance() {
     s_echo_end_us = 0;
     s_echo_waiting = true;
 
-    // Short critical section guarantees clean 12-15us trigger pulse
+    // Short critical section guarantees clean 15us trigger pulse
     portENTER_CRITICAL(&s_sensor_mux);
     gpio_set_level((gpio_num_t)current_trig_pin, 0);
     esp_rom_delay_us(4);
@@ -155,16 +161,16 @@ static float read_ultrasonic_distance() {
     gpio_set_level((gpio_num_t)current_trig_pin, 0);
     portEXIT_CRITICAL(&s_sensor_mux);
 
-    uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(45));
+    uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(60));
     s_echo_waiting = false;
 
     if (notified > 0 && s_echo_end_us > s_echo_start_us) {
         int64_t duration = s_echo_end_us - s_echo_start_us;
-        if (duration >= 60 && duration <= 30000) {
+        if (duration >= 40 && duration <= 25000) {
             float distance = (float)duration / 58.0f;
-            if (distance >= 2.0f && distance <= 400.0f) {
-                return distance;
-            }
+            if (distance < 2.0f) distance = 2.0f;
+            if (distance > 400.0f) distance = 400.0f;
+            return distance;
         }
     }
 
