@@ -116,8 +116,9 @@ static void send_full_status(void) {
     snprintf(buf, sizeof(buf), "CAL:ohl=%d,ohr=%d,oll=%d,olr=%d\n", ohl, ohr, oll, olr);
     ble_manager_send_notify(buf);
 
-    snprintf(buf, sizeof(buf), "STATUS:vol=%d,dist=%.1f\n",
-             audio_get_volume(), (double)sensor_get_distance());
+    snprintf(buf, sizeof(buf), "STATUS:vol=%d,dist=%.1f,sen=%d,th=%ld\n",
+             audio_get_volume(), (double)sensor_get_distance(),
+             sensor_is_enabled() ? 1 : 0, (long)sensor_get_threshold());
     ble_manager_send_notify(buf);
 
     int sll = 1, shr = 2, shl = 3, slr = 4;
@@ -195,11 +196,19 @@ static void execute_ble_command(const char* p) {
     if (strcmp(p, "sensor on") == 0 || strcmp(p, "sensor 1") == 0) {
         sensor_set_enabled(true);
         ble_manager_send_notify(">> Sensor Armed\n");
+        char s_buf[64];
+        snprintf(s_buf, sizeof(s_buf), "SENS:%.1f,1,%ld\n",
+                 (double)sensor_get_distance(), (long)sensor_get_threshold());
+        ble_manager_send_notify(s_buf);
         return;
     }
     if (strcmp(p, "sensor off") == 0 || strcmp(p, "sensor 0") == 0) {
         sensor_set_enabled(false);
         ble_manager_send_notify(">> Sensor Disarmed (Passive Monitor)\n");
+        char s_buf[64];
+        snprintf(s_buf, sizeof(s_buf), "SENS:%.1f,0,%ld\n",
+                 (double)sensor_get_distance(), (long)sensor_get_threshold());
+        ble_manager_send_notify(s_buf);
         return;
     }
     if (strncmp(p, "sens_thresh ", 12) == 0) {
@@ -446,9 +455,9 @@ static void execute_ble_command(const char* p) {
         return;
     }
 
-    if (strcmp(p, "status") == 0) { 
-        send_full_status(); 
-        return; 
+    if (strcmp(p, "status") == 0) {
+        send_full_status();
+        return;
     }
     if (strcmp(p, "reboot") == 0) {
         ble_manager_send_notify(">> Rebooting...\n");
@@ -456,10 +465,10 @@ static void execute_ble_command(const char* p) {
         esp_restart();
         return;
     }
-    if (strcmp(p, "cam_flip") == 0) { 
-        cam_toggle_flip(); 
-        ble_manager_send_notify(">> Cam Flipped\n"); 
-        return; 
+    if (strcmp(p, "cam_flip") == 0) {
+        cam_toggle_flip();
+        ble_manager_send_notify(">> Cam Flipped\n");
+        return;
     }
 
     bool is_num = true;

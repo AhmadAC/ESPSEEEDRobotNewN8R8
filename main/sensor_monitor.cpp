@@ -1,4 +1,5 @@
 
+main/sensor_monitor.cpp
 
 #include "sensor_monitor.h"
 #include "servo_controller.h"
@@ -7,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "esp_attr.h"
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
 #include "esp_log.h"
@@ -18,20 +20,48 @@ static const char *TAG = "SENSOR";
 
 static int32_t current_trig_pin = 5;
 static int32_t current_echo_pin = 6;
+static int s_isr_attached_pin = -1;
 
-// Disabled automatically by default on startup
+// Safety intervention disabled automatically by default on startup (passive distance monitor active)
 static bool sensor_safety_enabled = false;
 static bool safety_lock_engaged = false;
 static int32_t distance_threshold = 20;
 static int32_t reaction_delay = 0;
-static float current_distance = -1.0f;
+static volatile float current_distance = -1.0f;
 
 static TaskHandle_t sensor_task_handle = NULL;
+static portMUX_TYPE s_sensor_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static volatile int64_t s_echo_start_us = 0;
+static volatile int64_t s_echo_end_us = 0;
+static volatile bool s_echo_waiting = false;
+static volatile bool s_echo_rising_seen = false;
 
 static char tripped_action[16] = "sit";
 static char cleared_action[16] = "stand";
 static char tripped_audio[16] = "beep";
 static char cleared_audio[16] = "none";
+
+static void IRAM_ATTR echo_isr_handler(void *arg) {
+    if (!s_echo_waiting) return;
+    int level = gpio_get_level((gpio_num_t)current_echo_pin);
+    int64_t now = esp_timer_get_time();
+
+    if (level == 1 && !s_echo_rising_seen) {
+        s_echo_start_us = now;
+        s_echo_rising_seen = true;
+    } else if (level == 0 && s_echo_rising_seen) {
+        s_echo_end_us = now;
+        s_echo_waiting = false;
+        BaseType_t hp_woken = pdFALSE;
+        if (sensor_task_handle != NULL) {
+            vTaskNotifyGiveFromISR(sensor_task_handle, &hp_woken);
+            if (hp_woken) {
+                portYIELD_FROM_ISR();
+            }
+        }
+    }
+}
 
 static void load_sensor_nvs() {
     nvs_handle_t my_handle;
@@ -72,6 +102,13 @@ static void load_sensor_nvs() {
 }
 
 static void configure_sensor_gpios() {
+    s_echo_waiting = false;
+
+    if (s_isr_attached_pin >= 0) {
+        gpio_isr_handler_remove((gpio_num_t)s_isr_attached_pin);
+        s_isr_attached_pin = -1;
+    }
+
     gpio_reset_pin((gpio_num_t)current_trig_pin);
     gpio_reset_pin((gpio_num_t)current_echo_pin);
 
@@ -85,58 +122,56 @@ static void configure_sensor_gpios() {
     gpio_set_level((gpio_num_t)current_trig_pin, 0);
 
     gpio_config_t echo_io = {};
-    echo_io.intr_type = GPIO_INTR_DISABLE;
+    echo_io.intr_type = GPIO_INTR_ANYEDGE;
     echo_io.mode = GPIO_MODE_INPUT;
     echo_io.pin_bit_mask = (1ULL << current_echo_pin);
     echo_io.pull_down_en = GPIO_PULLDOWN_ENABLE;
     echo_io.pull_up_en = GPIO_PULLUP_DISABLE;
     gpio_config(&echo_io);
+
+    gpio_isr_handler_add((gpio_num_t)current_echo_pin, echo_isr_handler, NULL);
+    s_isr_attached_pin = (int)current_echo_pin;
 }
 
 static float read_ultrasonic_distance() {
-    // If Echo line is stuck HIGH, release it
-    if (gpio_get_level((gpio_num_t)current_echo_pin) != 0) {
-        gpio_set_direction((gpio_num_t)current_echo_pin, GPIO_MODE_OUTPUT);
-        gpio_set_level((gpio_num_t)current_echo_pin, 0);
-        esp_rom_delay_us(100);
-        gpio_set_direction((gpio_num_t)current_echo_pin, GPIO_MODE_INPUT);
-        esp_rom_delay_us(10);
+    // Allow any lingering echo pulse to settle before triggering
+    for (int w = 0; w < 15 && gpio_get_level((gpio_num_t)current_echo_pin) != 0; w++) {
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 
+    if (gpio_get_level((gpio_num_t)current_echo_pin) != 0) {
+        return -1.0f;
+    }
+
+    xTaskNotifyStateClear(NULL);
+    s_echo_rising_seen = false;
+    s_echo_start_us = 0;
+    s_echo_end_us = 0;
+    s_echo_waiting = true;
+
+    // Short critical section guarantees clean 12-15us trigger pulse
+    portENTER_CRITICAL(&s_sensor_mux);
     gpio_set_level((gpio_num_t)current_trig_pin, 0);
     esp_rom_delay_us(4);
-
-    // 15us HIGH trigger pulse
     gpio_set_level((gpio_num_t)current_trig_pin, 1);
     esp_rom_delay_us(15);
     gpio_set_level((gpio_num_t)current_trig_pin, 0);
+    portEXIT_CRITICAL(&s_sensor_mux);
 
-    int64_t wait_start = esp_timer_get_time();
-    while (gpio_get_level((gpio_num_t)current_echo_pin) == 0) {
-        if (esp_timer_get_time() - wait_start > 25000) {
-            return -1.0f;
+    uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(45));
+    s_echo_waiting = false;
+
+    if (notified > 0 && s_echo_end_us > s_echo_start_us) {
+        int64_t duration = s_echo_end_us - s_echo_start_us;
+        if (duration >= 60 && duration <= 30000) {
+            float distance = (float)duration / 58.0f;
+            if (distance >= 2.0f && distance <= 400.0f) {
+                return distance;
+            }
         }
     }
 
-    int64_t echo_start = esp_timer_get_time();
-    while (gpio_get_level((gpio_num_t)current_echo_pin) == 1) {
-        if (esp_timer_get_time() - echo_start > 30000) {
-            return -1.0f;
-        }
-    }
-    int64_t echo_end = esp_timer_get_time();
-    int64_t duration = echo_end - echo_start;
-
-    if (duration < 60 || duration > 30000) {
-        return -1.0f;
-    }
-
-    float distance = (float)duration / 58.0f;
-    if (distance > 400.0f || distance < 2.0f) {
-        return -1.0f;
-    }
-
-    return distance;
+    return -1.0f;
 }
 
 static void ultrasonic_safety_task(void *pvParameter) {
@@ -144,19 +179,27 @@ static void ultrasonic_safety_task(void *pvParameter) {
     bool last_lock_state = false;
     int64_t last_detection_time = 0;
     int consecutive_detections = 0;
+    int miss_count = 0;
 
     while (1) {
+        float dist = read_ultrasonic_distance();
+        if (dist > 0.0f) {
+            current_distance = dist;
+            miss_count = 0;
+        } else {
+            miss_count++;
+            if (miss_count >= 3) {
+                current_distance = -1.0f;
+            }
+        }
+
         if (!sensor_safety_enabled) {
-            current_distance = -1.0f;
             safety_lock_engaged = false;
             last_lock_state = false;
             consecutive_detections = 0;
-            vTaskDelay(pdMS_TO_TICKS(300));
+            vTaskDelay(pdMS_TO_TICKS(250));
             continue;
         }
-
-        float dist = read_ultrasonic_distance();
-        current_distance = dist;
 
         if (dist > 0.0f && dist < (float)distance_threshold) {
             consecutive_detections++;
@@ -194,15 +237,28 @@ static void ultrasonic_safety_task(void *pvParameter) {
 
 void sensor_monitor_init() {
     load_sensor_nvs();
+
+    esp_err_t isr_ret = gpio_install_isr_service(0);
+    if (isr_ret != ESP_OK && isr_ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "Failed to install GPIO ISR service: %s", esp_err_to_name(isr_ret));
+    }
+
     configure_sensor_gpios();
 
-    xTaskCreatePinnedToCore(ultrasonic_safety_task, "ultrasonic_task", 3072, NULL, 3, &sensor_task_handle, 1);
-    ESP_LOGI(TAG, "Ultrasonic HC-SR04 initialized (Trig=GPIO%ld, Echo=GPIO%ld, Safety=DISABLED)",
-             (long)current_trig_pin, (long)current_echo_pin);
+    xTaskCreatePinnedToCore(ultrasonic_safety_task, "ultrasonic_task", 3072, NULL, 4, &sensor_task_handle, 1);
+    ESP_LOGI(TAG, "Ultrasonic HC-SR04 initialized (Trig=GPIO%ld, Echo=GPIO%ld, Safety=%s)",
+             (long)current_trig_pin, (long)current_echo_pin, sensor_safety_enabled ? "ARMED" : "PASSIVE");
 }
 
 void sensor_set_pins(int trig, int echo) {
     if (trig <= 0 || echo <= 0 || trig == echo) return;
+
+    s_echo_waiting = false;
+    if (s_isr_attached_pin >= 0) {
+        gpio_isr_handler_remove((gpio_num_t)s_isr_attached_pin);
+        s_isr_attached_pin = -1;
+    }
+
     current_trig_pin = trig;
     current_echo_pin = echo;
 
@@ -229,7 +285,6 @@ void sensor_set_enabled(bool enabled) {
     sensor_safety_enabled = enabled;
     if (!enabled) {
         safety_lock_engaged = false;
-        current_distance = -1.0f;
     }
 
     nvs_handle_t my_handle;

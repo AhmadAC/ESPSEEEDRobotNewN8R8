@@ -32,7 +32,7 @@ function initSensorStorage() {
     const clearAud = localStorage.getItem("esp32_sens_clear_aud");
     if (clearAud) {
       const el = document.getElementById("sens-clear-aud");
-      if (clearAud) el.value = clearAud;
+      if (el) el.value = clearAud;
     }
   } catch (e) {}
 }
@@ -40,9 +40,15 @@ function initSensorStorage() {
 function updateSensorState(enabled) {
   sensorEnabled = enabled;
   const btn = document.getElementById("sensor-toggle-btn");
+  const tagEl = document.getElementById("sens-source-tag");
   if (btn) {
     btn.innerText = sensorEnabled ? "ENABLED" : "DISABLED";
     btn.style.background = sensorEnabled ? "#10b981" : "#475569";
+  }
+
+  if (tagEl && !sensorEnabled) {
+    tagEl.innerText = "STANDBY";
+    tagEl.style.color = "rgba(255,255,255,0.5)";
   }
 
   if (!sensorEnabled) {
@@ -160,7 +166,7 @@ function updateSensorConfig() {
   const th = parseInt(document.getElementById("sens-dist-slider")?.value || 20, 10);
   const trip = document.getElementById("sens-trip-act")?.value || "sit";
   const clear = document.getElementById("sens-clear-act")?.value || "stand";
-  
+
   const tripAudEl = document.getElementById("sens-trip-aud");
   const clearAudEl = document.getElementById("sens-clear-aud");
   const atrip = tripAudEl ? tripAudEl.value : "beep";

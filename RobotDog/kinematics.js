@@ -1,4 +1,6 @@
 
+RobotDog/kinematics.js
+
 let legAngles = { hl: 90, hr: 90, ll: 90, lr: 90 };
 let legOffsets = { hl: 0, hr: 0, ll: 0, lr: 11 };
 
@@ -28,6 +30,7 @@ let isOffsetMode = false;
 
 let pendingLeg = {};
 let legThrottleTimer = null;
+let lastLocalOffsetChangeMs = 0;
 
 function initLegStorage() {
   try {
@@ -43,21 +46,51 @@ function initLegStorage() {
   updateAllLegUI();
 }
 
+function formatOffsetDisplay(val) {
+  const num = parseInt(val, 10) || 0;
+  return (num > 0 ? "+" : "") + num;
+}
+
+function updateLegOffsetDisplays(k) {
+  const num = parseInt(legOffsets[k], 10) || 0;
+  legOffsets[k] = num;
+
+  const offEl = document.getElementById(`o${k}-val`);
+  if (offEl) offEl.innerText = String(num);
+
+  if (isOffsetMode) {
+    const sl = document.getElementById(`${k}-slider`);
+    if (sl && parseInt(sl.value, 10) !== num) sl.value = String(num);
+
+    const valEl = document.getElementById(`${k}-val`);
+    if (valEl) valEl.innerText = formatOffsetDisplay(num);
+  }
+}
+
 function updateAllLegUI() {
   ["hl", "hr", "ll", "lr"].forEach(k => {
+    const numOffset = parseInt(legOffsets[k], 10) || 0;
+    legOffsets[k] = numOffset;
+
     const offEl = document.getElementById(`o${k}-val`);
-    if (offEl) offEl.innerText = legOffsets[k];
+    if (offEl) offEl.innerText = String(numOffset);
 
     const sl = document.getElementById(`${k}-slider`);
     const hdrEl = document.getElementById(`${k}-header`);
+    const nudgeMinusBtn = document.getElementById(`${k}-nudge-minus`);
+    const nudgePlusBtn = document.getElementById(`${k}-nudge-plus`);
     const displayName = legNames[k] || k.toUpperCase();
 
     if (isOffsetMode) {
-      if (sl) { sl.classList.add("offset-slider"); sl.min = "-45"; sl.max = "45"; sl.value = legOffsets[k]; }
-      if (hdrEl) hdrEl.innerHTML = `${displayName} Trim: <span id="${k}-val" style="color:#f59e0b; font-family:monospace; font-weight:700;">${legOffsets[k] > 0 ? '+' : ''}${legOffsets[k]}</span>`;
+      if (sl) { sl.classList.add("offset-slider"); sl.min = "-45"; sl.max = "45"; sl.value = String(numOffset); }
+      if (hdrEl) hdrEl.innerHTML = `${displayName} Trim: <span id="${k}-val" style="color:#f59e0b; font-family:monospace; font-weight:700;">${formatOffsetDisplay(numOffset)}</span>`;
+      if (nudgeMinusBtn) nudgeMinusBtn.innerText = "-5 Offset";
+      if (nudgePlusBtn) nudgePlusBtn.innerText = "+5 Offset";
     } else {
-      if (sl) { sl.classList.remove("offset-slider"); sl.min = "0"; sl.max = "180"; sl.value = legAngles[k]; }
+      if (sl) { sl.classList.remove("offset-slider"); sl.min = "0"; sl.max = "180"; sl.value = String(legAngles[k]); }
       if (hdrEl) hdrEl.innerHTML = `${displayName}: <span id="${k}-val" style="color:#38bdf8; font-family:monospace; font-weight:700;">${legAngles[k]} deg</span>`;
+      if (nudgeMinusBtn) nudgeMinusBtn.innerText = "-5 deg";
+      if (nudgePlusBtn) nudgePlusBtn.innerText = "+5 deg";
     }
   });
 }
@@ -90,25 +123,39 @@ function getSyncedLegs(primaryLeg) {
   return [primaryLeg];
 }
 
+function scheduleLegCommandFlush() {
+  if (legThrottleTimer) return;
+  legThrottleTimer = setTimeout(async () => {
+    legThrottleTimer = null;
+    const cmds = Object.values(pendingLeg);
+    pendingLeg = {};
+    for (let i = 0; i < cmds.length; i++) {
+      await sendCommand(cmds[i]);
+      if (i < cmds.length - 1) {
+        await new Promise(r => setTimeout(r, 35));
+      }
+    }
+    if (Object.keys(pendingLeg).length > 0) {
+      scheduleLegCommandFlush();
+    }
+  }, 45);
+}
+
 function onLegSlider(leg, val) {
   const parsedVal = parseInt(val, 10);
+  if (isNaN(parsedVal)) return;
 
   if (isOffsetMode) {
+    lastLocalOffsetChangeMs = Date.now();
     const targetLegs = getSyncedLegs(leg);
     targetLegs.forEach(k => {
-      legOffsets[k] = parsedVal;
-      const offEl = document.getElementById(`o${k}-val`);
-      if (offEl) offEl.innerText = parsedVal;
-      const valEl = document.getElementById(`${k}-val`);
-      if (valEl) valEl.innerText = `${parsedVal > 0 ? '+' : ''}${parsedVal}`;
-      const sl = document.getElementById(`${k}-slider`);
-      if (sl && sl.value != parsedVal) sl.value = parsedVal;
-      pendingLeg[`offset_${k}`] = `offset ${k} ${parsedVal}`;
+      legOffsets[k] = Math.max(-45, Math.min(45, parsedVal));
+      updateLegOffsetDisplays(k);
+      pendingLeg[`offset_${k}`] = `offset ${k} ${legOffsets[k]}`;
     });
     try { localStorage.setItem("esp32_leg_offsets", JSON.stringify(legOffsets)); } catch (e) {}
   } else {
     if (syncAllActive) {
-      // Staggered unified all-legs update prevents inrush brownout
       ["hl", "hr", "ll", "lr"].forEach(k => {
         legAngles[k] = parsedVal;
         const valEl = document.getElementById(`${k}-val`);
@@ -147,72 +194,60 @@ function onLegSlider(leg, val) {
     }
   }
 
-  if (!legThrottleTimer) {
-    legThrottleTimer = setTimeout(async () => {
-      legThrottleTimer = null;
-      const cmds = Object.values(pendingLeg);
-      pendingLeg = {};
-      for (let i = 0; i < cmds.length; i++) {
-        await sendCommand(cmds[i]);
-        if (i < cmds.length - 1) {
-          await new Promise(r => setTimeout(r, 35));
-        }
-      }
-    }, 45);
-  }
+  scheduleLegCommandFlush();
 }
 
-async function nudgeLegAngle(leg, delta) {
+function nudgeLegAngle(leg, delta) {
+  if (isOffsetMode) {
+    adjustOffset(leg, delta);
+    return;
+  }
+
   if (syncAllActive) {
-    let next = (legAngles["hl"] || 90) + delta;
-    if (next < 0) next = 0; if (next > 180) next = 180;
+    let next = (parseInt(legAngles["hl"], 10) || 90) + delta;
+    if (next < 0) next = 0;
+    if (next > 180) next = 180;
     ["hl", "hr", "ll", "lr"].forEach(k => {
       legAngles[k] = next;
-      const sl = document.getElementById(`${k}-slider`); if (sl) sl.value = next;
+      const sl = document.getElementById(`${k}-slider`); if (sl) sl.value = String(next);
       const valEl = document.getElementById(`${k}-val`); if (valEl) valEl.innerText = `${next} deg`;
     });
+    pendingLeg = { all: `all ${next}` };
     try { localStorage.setItem("esp32_leg_angles", JSON.stringify(legAngles)); } catch (e) {}
-    await sendCommand(`all ${next}`);
+    scheduleLegCommandFlush();
     return;
   }
 
   const targetLegs = getSyncedLegs(leg);
-  for (let i = 0; i < targetLegs.length; i++) {
-    const k = targetLegs[i];
-    let next = (legAngles[k] || 90) + delta;
-    if (next < 0) next = 0; if (next > 180) next = 180;
+  targetLegs.forEach(k => {
+    let next = (parseInt(legAngles[k], 10) || 90) + delta;
+    if (next < 0) next = 0;
+    if (next > 180) next = 180;
     legAngles[k] = next;
-    if (!isOffsetMode) {
-      const sl = document.getElementById(`${k}-slider`); if (sl) sl.value = next;
-      const valEl = document.getElementById(`${k}-val`); if (valEl) valEl.innerText = `${next} deg`;
-    }
-    await sendCommand(`${k} ${next}`);
-    if (i < targetLegs.length - 1) {
-      await new Promise(r => setTimeout(r, 35));
-    }
-  }
+    const sl = document.getElementById(`${k}-slider`); if (sl) sl.value = String(next);
+    const valEl = document.getElementById(`${k}-val`); if (valEl) valEl.innerText = `${next} deg`;
+    pendingLeg[k] = `${k} ${next}`;
+  });
   try { localStorage.setItem("esp32_leg_angles", JSON.stringify(legAngles)); } catch (e) {}
+  scheduleLegCommandFlush();
 }
 
-async function adjustOffset(leg, delta) {
+function adjustOffset(leg, delta) {
+  lastLocalOffsetChangeMs = Date.now();
   const targetLegs = getSyncedLegs(leg);
-  for (let i = 0; i < targetLegs.length; i++) {
-    const k = targetLegs[i];
-    legOffsets[k] = (legOffsets[k] || 0) + delta;
-    if (legOffsets[k] < -45) legOffsets[k] = -45;
-    if (legOffsets[k] > 45) legOffsets[k] = 45;
-    const offEl = document.getElementById(`o${k}-val`); if (offEl) offEl.innerText = legOffsets[k];
-    if (isOffsetMode) {
-      const sl = document.getElementById(`${k}-slider`); if (sl) sl.value = legOffsets[k];
-      const valEl = document.getElementById(`${k}-val`); if (valEl) valEl.innerText = `${legOffsets[k] > 0 ? '+' : ''}${legOffsets[k]}`;
-    }
-    await sendCommand(`offset ${k} ${legOffsets[k]}`);
-    appendLog("Trim", `${k.toUpperCase()} Offset -> ${legOffsets[k]}`);
-    if (i < targetLegs.length - 1) {
-      await new Promise(r => setTimeout(r, 35));
-    }
-  }
+
+  targetLegs.forEach(k => {
+    let next = (parseInt(legOffsets[k], 10) || 0) + delta;
+    if (next < -45) next = -45;
+    if (next > 45) next = 45;
+    legOffsets[k] = next;
+    updateLegOffsetDisplays(k);
+    pendingLeg[`offset_${k}`] = `offset ${k} ${next}`;
+    appendLog("Trim", `${k.toUpperCase()} Offset -> ${next}`);
+  });
+
   try { localStorage.setItem("esp32_leg_offsets", JSON.stringify(legOffsets)); } catch (e) {}
+  scheduleLegCommandFlush();
 }
 
 async function saveCalibrationOffsets() {
@@ -221,6 +256,7 @@ async function saveCalibrationOffsets() {
   if (txt) txt.innerText = "Saving to Flash...";
   if (btn) btn.style.background = "#0284c7";
 
+  lastLocalOffsetChangeMs = Date.now();
   ["hl","hr","ll","lr"].forEach(k => { legAngles[k] = 90; });
   try {
     localStorage.setItem("esp32_leg_offsets", JSON.stringify(legOffsets));
@@ -261,6 +297,7 @@ function resetToStandPose() {
 }
 
 function requestCalibrationSync() {
+  lastLocalOffsetChangeMs = 0;
   sendCommand("cal_get");
   sendCommand("status");
   sendCommand("gethw");
@@ -321,15 +358,18 @@ function applyReceivedAngles(hl, hr, ll, lr) {
 }
 
 function applyReceivedOffsets(text) {
+  if (Date.now() - lastLocalOffsetChangeMs < 3000) {
+    return;
+  }
+
   const moHL = text.match(/ohl=(-?\d+)/);
   const moHR = text.match(/ohr=(-?\d+)/);
   const moLL = text.match(/oll=(-?\d+)/);
   const moLR = text.match(/olr=(-?\d+)/);
-  if (moHL) { legOffsets.hl = parseInt(moHL[1], 10); const el = document.getElementById("ohl-val"); if (el) el.innerText = moHL[1]; }
-  if (moHR) { legOffsets.hr = parseInt(moHR[1], 10); const el = document.getElementById("ohr-val"); if (el) el.innerText = moHR[1]; }
-  if (moLL) { legOffsets.ll = parseInt(moLL[1], 10); const el = document.getElementById("oll-val"); if (el) el.innerText = moLL[1]; }
-  if (moLR) { legOffsets.lr = parseInt(moLR[1], 10); const el = document.getElementById("olr-val"); if (el) el.innerText = moLR[1]; }
-  if (isOffsetMode) updateAllLegUI();
+  if (moHL) { legOffsets.hl = parseInt(moHL[1], 10); updateLegOffsetDisplays("hl"); }
+  if (moHR) { legOffsets.hr = parseInt(moHR[1], 10); updateLegOffsetDisplays("hr"); }
+  if (moLL) { legOffsets.ll = parseInt(moLL[1], 10); updateLegOffsetDisplays("ll"); }
+  if (moLR) { legOffsets.lr = parseInt(moLR[1], 10); updateLegOffsetDisplays("lr"); }
 }
 
 function applyReceivedHardwarePins(text) {
@@ -428,7 +468,6 @@ async function saveAllHardwareConfig() {
 
   updateAllLegUI();
 
-  // Transmit hardware reconfiguration to ESP32 over BLE with safety spacing
   await sendCommand(`setnames ${legNames.hl.replace(/\s+/g, "_")} ${legNames.hr.replace(/\s+/g, "_")} ${legNames.ll.replace(/\s+/g, "_")} ${legNames.lr.replace(/\s+/g, "_")}`);
   await new Promise(r => setTimeout(r, 25));
   await sendCommand(`setpins leg ${hardwarePins.srv_ll} ${hardwarePins.srv_hr} ${hardwarePins.srv_hl} ${hardwarePins.srv_lr}`);

@@ -1,3 +1,6 @@
+
+RobotDog/ble.js
+
 const UART_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const UART_RX_CHAR_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
 const UART_TX_CHAR_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";
@@ -463,13 +466,14 @@ function handleIncomingBleData(rawText, sourceTag = "BLE") {
       const mSen = text.match(/sen=(\d+)/i);
       const mTh = text.match(/th=(\d+)/i);
 
-      if (mDist) {
-        const distVal = parseFloat(mDist[1]);
-        const thVal = mTh ? parseInt(mTh[1], 10) : 20;
-        updateDistanceUI(distVal, thVal, sourceTag);
-      }
       if (mSen) {
         updateSensorState(mSen[1] === "1");
+      }
+      if (mDist) {
+        const distVal = parseFloat(mDist[1]);
+        const sliderTh = parseInt(document.getElementById("sens-dist-slider")?.value, 10);
+        const thVal = mTh ? parseInt(mTh[1], 10) : (!isNaN(sliderTh) ? sliderTh : 20);
+        updateDistanceUI(distVal, thVal, sourceTag);
       }
     }
     else if (text.startsWith("CAL:")) {
