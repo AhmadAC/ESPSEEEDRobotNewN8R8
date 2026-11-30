@@ -138,6 +138,51 @@
       </div>
     </div>
 
+    <!-- Speaker & Audio Control Panel -->
+    <div class="glass-panel" style="border-radius:16px; padding:12px; display:flex; flex-direction:column; gap:10px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.05em; color:#34d399; display:flex; align-items:center; gap:6px;">
+          <svg style="width:15px; height:15px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+          </svg>
+          Speaker &amp; Audio
+        </span>
+        <span id="vol-val" style="font-size:11px; font-family:monospace; font-weight:700; color:#34d399; background:rgba(16,185,129,0.12); padding:2px 8px; border-radius:9999px; border:1px solid rgba(16,185,129,0.3);">Vol: 80%</span>
+      </div>
+
+      <div style="display:flex; align-items:center; gap:8px;">
+        <button id="btn-vol-down" type="button" class="trim-btn" onclick="adjustVolumeStep(-10)" style="padding:6px 8px; min-width:44px;">-10%</button>
+        <input type="range" id="vol-slider" min="0" max="100" value="80" oninput="onVolSliderMove(this.value)" style="flex:1;">
+        <button id="btn-vol-up" type="button" class="trim-btn" onclick="adjustVolumeStep(10)" style="padding:6px 8px; min-width:44px;">+10%</button>
+      </div>
+
+      <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px;">
+        <button id="btn-speaker-bark" type="button" class="touch-btn" onclick="triggerBark()" style="padding:9px 6px; font-size:11px; background:#0f766e; border-color:rgba(45,212,191,0.4); flex-direction:row; gap:6px;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 11l18-5v12L3 14v-3z"></path>
+            <path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"></path>
+          </svg>
+          <span>Bark</span>
+        </button>
+        <button id="btn-speaker-beep" type="button" class="touch-btn" onclick="triggerBeep()" style="padding:9px 6px; font-size:11px; flex-direction:row; gap:6px;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+          </svg>
+          <span>Test Beep</span>
+        </button>
+        <button id="vol-mute-btn" type="button" class="touch-btn" onclick="toggleMute()" style="padding:9px 6px; font-size:11px; flex-direction:row; gap:6px;">
+          <svg id="vol-mute-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+          </svg>
+          <span id="vol-mute-text">Mute</span>
+        </button>
+      </div>
+    </div>
+
     <!-- Leg Synchronization Modes -->
     <div class="glass-panel" style="border-radius:16px; padding:12px; display:flex; flex-direction:column; gap:8px;">
       <div style="display:flex; justify-content:space-between; align-items:center;">

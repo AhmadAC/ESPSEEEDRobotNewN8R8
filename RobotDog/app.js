@@ -9,6 +9,7 @@ function handleSendCustom(e) {
 
 window.addEventListener("DOMContentLoaded", () => {
   initBackendUI();
+  initAudioStorage();
   initLegStorage();
   initSwitchButtonMap();
   initSensorStorage();
