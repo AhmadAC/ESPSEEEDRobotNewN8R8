@@ -35,6 +35,7 @@
 #include "web_server.h"
 #include "ble_manager.h"
 #include "audio_player.h"
+#include "dog_espnow.h"
 
 static const char *TAG = "MAIN";
 
@@ -420,6 +421,7 @@ extern "C" void app_main(void) {
         audio_player_init();
         sensor_monitor_init();
         servo_controller_init();
+        dog_espnow_init();      // direct ESP-NOW control from the smartwatch Dog app (no router needed)
     }
 
     // 8. Console Task

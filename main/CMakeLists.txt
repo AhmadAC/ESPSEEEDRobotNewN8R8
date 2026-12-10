@@ -35,5 +35,6 @@ idf_component_register(SRCS "main.cpp"
                             "web_html_robot_scripts.cpp"
                             "ble_manager.cpp"
                             "audio_player.cpp"
+                            "dog_espnow.cpp"
                     INCLUDE_DIRS "."
                     EMBED_FILES "${AUDIO_FILE}")

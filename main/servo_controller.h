@@ -9,6 +9,9 @@ void servo_set_target_silent(const char *id, int angle);
 void servo_apply_targets(void);
 void servo_set_action(const char *action_name);
 void servo_set_action_bypass(const char *action_name);
+// Smartwatch Dog app: continuous walking / turning, see servo_animation_drive().
+// left_pct / right_pct -100..100. Both (near) zero ends the walk with a stand pose.
+void servo_drive(int left_pct, int right_pct);
 void servo_get_angles(int *ll, int *hr, int *hl, int *lr);
 void servo_get_offsets(int *ll, int *hr, int *hl, int *lr);
 

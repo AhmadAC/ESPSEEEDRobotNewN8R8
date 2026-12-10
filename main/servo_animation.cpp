@@ -15,6 +15,14 @@ static int s_wait_counter = 0;
 
 static int32_t s_app_ll = -1, s_app_hr = -1, s_app_hl = -1, s_app_lr = -1;
 
+// Drive gait (anim 15), see servo_animation_drive()
+#define ANIM_DRIVE        15
+#define DRIVE_SWING_MAG   28      // same swing as the normal trot (anim 1 / 2)
+#define DRIVE_STEP_MIN    4       // deg per 8 ms tick at the lowest speed
+#define DRIVE_STEP_SPAN   5       // + up to this many at full speed
+static volatile int s_drive_left = 0;
+static volatile int s_drive_right = 0;
+
 void servo_animation_apply_staggered(void) {
     if (!servo_hw_is_active()) return;
     int t_ll, t_hr, t_hl, t_lr;
@@ -303,6 +311,46 @@ static void servo_animation_task(void *pv) {
                     servo_hw_schedule_relax();
                 }
             }
+        }
+        // -----------------------------------------------------------------
+        // DRIVE GAIT (ANIM 15): trot with a separate signed amplitude per side
+        // The larger side always uses the full swing, the other side is scaled
+        // against it, so the steering ratio is kept while the speed only
+        // changes how fast the legs cycle.
+        //   state 0: HL, LR swing by the left / right amplitude, HR, LL opposite
+        //   state 2: the mirror image, states 1 and 3 return to neutral
+        // With left == right this is exactly the forward / backward trot.
+        // -----------------------------------------------------------------
+        else if (s_active_anim == ANIM_DRIVE) {
+            servo_hw_cancel_relax();
+            int l = s_drive_left, r = s_drive_right;
+            int m = (l < 0 ? -l : l);
+            if ((r < 0 ? -r : r) > m) m = (r < 0 ? -r : r);
+            if (m < 1) m = 1;
+            int sl = DRIVE_SWING_MAG * l / m;       // signed amplitude of the left-side legs
+            int sr = DRIVE_SWING_MAG * r / m;       // signed amplitude of the right-side legs
+            int step = DRIVE_STEP_MIN + (DRIVE_STEP_SPAN * m) / 100;
+
+            int target_hl = 90, target_lr = 90, target_hr = 90, target_ll = 90;
+            if (s_anim_state == 0) {
+                target_hl = 90 + sl; target_ll = 90 - sl;
+                target_hr = 90 - sr; target_lr = 90 + sr;
+            } else if (s_anim_state == 2) {
+                target_hl = 90 - sl; target_ll = 90 + sl;
+                target_hr = 90 + sr; target_lr = 90 - sr;
+            }
+
+            bool d_hl = servo_hw_step_towards(SERVO_HIGH_LEFT_CH, 180 - target_hl, -o_hl, step);
+            bool d_lr = servo_hw_step_towards(SERVO_LOW_RIGHT_CH, target_lr, o_lr, step);
+            vTaskDelay(pdMS_TO_TICKS(8));
+
+            bool d_hr = servo_hw_step_towards(SERVO_HIGH_RIGHT_CH, target_hr, o_hr, step);
+            bool d_ll = servo_hw_step_towards(SERVO_LOW_LEFT_CH, 180 - target_ll, -o_ll, step);
+            vTaskDelay(pdMS_TO_TICKS(8));
+
+            if (d_hl && d_lr && d_hr && d_ll) {
+                s_anim_state = (s_anim_state + 1) % 4;
+            }
         } else if (s_active_anim == 12) {
             // SIT (Index 0) - Gentle 3 deg/step to eliminate battery brownout
             anim_step_concurrent(0, 3);
@@ -327,6 +375,22 @@ void servo_animation_start(int anim_id) {
     s_anim_state = 0;
     s_anim_pos = 90;
     s_wait_counter = 0;
+    servo_hw_set_active(true);
+}
+
+void servo_animation_drive(int left_pct, int right_pct) {
+    if (left_pct > 100) left_pct = 100;
+    if (left_pct < -100) left_pct = -100;
+    if (right_pct > 100) right_pct = 100;
+    if (right_pct < -100) right_pct = -100;
+    s_drive_left = left_pct;
+    s_drive_right = right_pct;
+    if (s_active_anim != ANIM_DRIVE) {          // already walking: only the amplitudes change
+        s_active_anim = ANIM_DRIVE;
+        s_anim_state = 0;
+        s_anim_pos = 90;
+        s_wait_counter = 0;
+    }
     servo_hw_set_active(true);
 }
 

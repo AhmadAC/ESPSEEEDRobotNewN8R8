@@ -5,6 +5,7 @@
 #include "servo_animation.h"
 #include "sensor_monitor.h"
 #include <string.h>
+#include <stdlib.h>
 
 void servo_controller_init(void) {
     servo_storage_init();
@@ -54,6 +55,17 @@ void servo_apply_targets(void) {
 void servo_set_action(const char *action_name) {
     if (sensor_is_safety_locked()) return;
     servo_set_action_bypass(action_name);
+}
+
+void servo_drive(int left_pct, int right_pct) {
+    if (sensor_is_safety_locked()) return;
+    if (abs(left_pct) < 8 && abs(right_pct) < 8) {
+        // Released: finish with a stand pose (it relaxes the servos by itself afterwards). Do nothing when the dog
+        // is not walking, so a gesture such as SIT is never overridden by the idle packets of the remote.
+        if (servo_animation_get_active() == 15) servo_animation_start(8);
+        return;
+    }
+    servo_animation_drive(left_pct, right_pct);
 }
 
 void servo_set_action_bypass(const char *action_name) {

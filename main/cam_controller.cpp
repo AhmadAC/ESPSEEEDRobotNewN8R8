@@ -1,5 +1,6 @@
 // main\cam_controller.cpp
 #include "cam_controller.h"
+#include "dog_espnow.h"
 #include "claw_controller.h"
 #include "esp_camera.h"
 #include "esp_now.h"
@@ -194,6 +195,7 @@ void cam_controller_init() {
 
 void cam_espnow_init() {
     if (espnow_initialized) return;
+    if (dog_espnow_is_running()) { espnow_initialized = true; return; }   // ROBOT profile: ESP-NOW is already up (dog_espnow.cpp)
     
     esp_wifi_get_mac(WIFI_IF_STA, cam_mac);
     
