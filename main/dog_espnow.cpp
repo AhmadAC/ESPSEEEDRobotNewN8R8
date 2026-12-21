@@ -235,6 +235,9 @@ static void dog_task(void *arg) {
             }
         }
 
+        // The watch runs the obstacle reaction while it controls the dog; take the built-in one back when it is gone.
+        sensor_set_remote_managed(have_ctrl && (now - last_ctrl_us) < (int64_t)DOG_LINK_IDLE_MS * 1000);
+
         // heartbeat so the watch knows the link is alive
         if (have_ctrl && (now - last_ctrl_us) < (int64_t)DOG_LINK_IDLE_MS * 1000 &&
             (now - last_status_us) >= (int64_t)DOG_STATUS_EVERY_MS * 1000) {

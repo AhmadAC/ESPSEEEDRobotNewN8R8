@@ -25,6 +25,7 @@ static bool safety_lock_engaged = false;
 static int32_t distance_threshold = 20;
 static int32_t reaction_delay = 0;
 static volatile float current_distance = -1.0f;
+static volatile bool s_remote_managed = false;   // a watch is controlling the dog and handles the obstacle reaction
 
 static TaskHandle_t sensor_task_handle = NULL;
 static portMUX_TYPE s_sensor_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -196,11 +197,12 @@ static void ultrasonic_safety_task(void *pvParameter) {
             }
         }
 
-        if (!sensor_safety_enabled) {
+        if (!sensor_safety_enabled || s_remote_managed) {
+            // Disarmed, or the watch is in charge: no built-in lock / audio / action (the watch does them, with its own settings).
             safety_lock_engaged = false;
             last_lock_state = false;
             consecutive_detections = 0;
-            vTaskDelay(pdMS_TO_TICKS(250));
+            vTaskDelay(pdMS_TO_TICKS(s_remote_managed ? 100 : 250));
             continue;
         }
 
@@ -283,6 +285,14 @@ void sensor_get_pins(int *trig, int *echo) {
 }
 
 bool sensor_is_enabled() { return sensor_safety_enabled; }
+
+void sensor_set_remote_managed(bool remote) {
+    if (s_remote_managed == remote) return;
+    s_remote_managed = remote;
+    if (remote) safety_lock_engaged = false;
+    ESP_LOGI(TAG, "Obstacle reaction handled by %s", remote ? "the watch" : "the dog (built-in)");
+}
+bool sensor_is_remote_managed() { return s_remote_managed; }
 
 void sensor_set_enabled(bool enabled) {
     sensor_safety_enabled = enabled;
