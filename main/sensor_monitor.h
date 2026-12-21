@@ -10,12 +10,6 @@ void sensor_set_threshold(int32_t threshold);
 float sensor_get_distance();
 bool sensor_is_safety_locked();
 
-// While a watch (ESP-NOW "Dog" app) is controlling the dog, the watch runs the obstacle reaction itself (its own threshold,
-// tripped / cleared action and audio). The dog's built-in reaction (action + audio + lock) is then switched off so it does
-// not beep / sit on top of what was set on the watch. Set by dog_espnow.cpp; falls back to the built-in one when the watch is gone.
-void sensor_set_remote_managed(bool remote);
-bool sensor_is_remote_managed();
-
 // Dynamic GPIO Hardware Pins Configuration
 void sensor_set_pins(int trig, int echo);
 void sensor_get_pins(int *trig, int *echo);
