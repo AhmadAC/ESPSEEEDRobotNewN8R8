@@ -11,7 +11,7 @@ float sensor_get_distance();
 bool sensor_is_safety_locked();
 
 // Dynamic GPIO Hardware Pins Configuration
-void sensor_set_pins(int trig, int echo);
+bool sensor_set_pins(int trig, int echo);   // false: rejected, or not written to NVS
 void sensor_get_pins(int *trig, int *echo);
 
 // Reaction time modifier

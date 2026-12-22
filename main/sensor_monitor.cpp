@@ -253,8 +253,8 @@ void sensor_monitor_init() {
              (long)current_trig_pin, (long)current_echo_pin, sensor_safety_enabled ? "ARMED" : "PASSIVE");
 }
 
-void sensor_set_pins(int trig, int echo) {
-    if (trig <= 0 || echo <= 0 || trig == echo) return;
+bool sensor_set_pins(int trig, int echo) {
+    if (trig <= 0 || echo <= 0 || trig == echo) return false;
 
     s_echo_waiting = false;
     if (s_isr_attached_pin >= 0) {
@@ -265,16 +265,18 @@ void sensor_set_pins(int trig, int echo) {
     current_trig_pin = trig;
     current_echo_pin = echo;
 
+    bool saved = false;
     nvs_handle_t my_handle;
     if (nvs_open("storage", NVS_READWRITE, &my_handle) == ESP_OK) {
-        nvs_set_i32(my_handle, "sens_trig", current_trig_pin);
-        nvs_set_i32(my_handle, "sens_echo", current_echo_pin);
-        nvs_commit(my_handle);
+        saved = nvs_set_i32(my_handle, "sens_trig", current_trig_pin) == ESP_OK &&
+                nvs_set_i32(my_handle, "sens_echo", current_echo_pin) == ESP_OK &&
+                nvs_commit(my_handle) == ESP_OK;
         nvs_close(my_handle);
     }
     configure_sensor_gpios();
     ESP_LOGI(TAG, "Ultrasonic Sensor pins updated: Trig=GPIO%ld, Echo=GPIO%ld",
              (long)current_trig_pin, (long)current_echo_pin);
+    return saved;
 }
 
 void sensor_get_pins(int *trig, int *echo) {

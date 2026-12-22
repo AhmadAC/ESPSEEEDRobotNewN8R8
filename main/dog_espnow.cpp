@@ -14,6 +14,9 @@
 //            Released / no CTRL packet for 600 ms (watch out of range, app closed) -> the dog stands and relaxes.
 // Gestures:  the watch sets `gesture` for ~350 ms and bumps `gseq`; the dog runs a gesture once per new `gseq`.
 //
+// Sensor pins: the watch reads (PINS_GET) and changes (PINS_SET) the ultrasonic TRIG / ECHO GPIOs; SET is checked
+//            here and saved to NVS. The dog answers both with PINS.
+//
 // Packet layout: keep in sync with dog_packet_t in the watch (Smartwatch_OS/main/robot_link.h).
 #include "dog_espnow.h"
 #include "servo_controller.h"
@@ -73,6 +76,31 @@ typedef struct __attribute__((packed)) {
     uint8_t flags;      // STATUS: DOG_FLAG_*
 } dog_packet_t;
 
+// Ultrasonic sensor GPIO pins (stored in the dog's NVS). Short dog_pins_packet_t, same 'W','D' magic.
+//   PINS_GET  watch -> dog   "which pins do you use?"
+//   PINS_SET  watch -> dog   "use and save these pins"
+//   PINS      dog -> watch   pins the dog uses now + result; seq is copied from the request
+#define DOG_PKT_PINS_GET        4
+#define DOG_PKT_PINS_SET        5
+#define DOG_PKT_PINS            6
+enum {
+    DOG_PINS_CURRENT = 0,   // answer to PINS_GET
+    DOG_PINS_SAVED,
+    DOG_PINS_BAD_GPIO,      // flash / PSRAM / USB / boot / mic pin, or no such GPIO
+    DOG_PINS_SAME,          // TRIG and ECHO on one pin
+    DOG_PINS_USED_SERVO,
+    DOG_PINS_USED_AUDIO,
+    DOG_PINS_NVS_FAIL,
+};
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','D'
+    uint8_t type;       // DOG_PKT_PINS*
+    uint8_t seq;
+    uint8_t trig;
+    uint8_t echo;
+    uint8_t result;     // PINS: DOG_PINS_*
+} dog_pins_packet_t;
+
 typedef struct {
     uint8_t mac[6];
     dog_packet_t pkt;
@@ -87,11 +115,13 @@ bool dog_espnow_is_running(void) { return s_running; }
 // Runs in the Wi-Fi task: copy and return, everything else happens in dog_task().
 static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     if (!info || !info->src_addr || !data || !s_q) return;
-    if (len != (int)sizeof(dog_packet_t) || data[0] != 'W' || data[1] != 'D') return;
-    if (data[2] != DOG_PKT_DISCOVER && data[2] != DOG_PKT_CTRL) return;
-    rx_item_t it;
+    if (len < 3 || data[0] != 'W' || data[1] != 'D') return;
+    bool normal = len == (int)sizeof(dog_packet_t) && (data[2] == DOG_PKT_DISCOVER || data[2] == DOG_PKT_CTRL);
+    bool pins = len == (int)sizeof(dog_pins_packet_t) && (data[2] == DOG_PKT_PINS_GET || data[2] == DOG_PKT_PINS_SET);
+    if (!normal && !pins) return;
+    rx_item_t it = {};
     memcpy(it.mac, info->src_addr, 6);
-    memcpy(&it.pkt, data, sizeof(dog_packet_t));
+    memcpy(&it.pkt, data, len);                 // a pins packet only fills the first bytes
     xQueueSend(s_q, &it, 0);
 }
 
@@ -138,6 +168,46 @@ static void send_status(const uint8_t *mac, uint8_t seq) {
         ESP_LOGW(TAG, "status send: %s", esp_err_to_name(e));
         esp_now_del_peer(mac);      // re-created (with the right interface) on the next try
     }
+}
+
+// ---- sensor pins ---------------------------------------------------------------------------------------------
+// ESP32-S3 N8R8. Keep in sync with SENSOR_GPIOS[] in the watch (app_dog_ui.c).
+static bool pin_usable(int p) {
+    return (p >= 1 && p <= 18) || p == 21 || (p >= 38 && p <= 40) || p == 43 || p == 44 || p == 47 || p == 48;
+}
+
+static uint8_t check_pins(int trig, int echo) {
+    if (!pin_usable(trig) || !pin_usable(echo)) return DOG_PINS_BAD_GPIO;
+    if (trig == echo) return DOG_PINS_SAME;
+    int s[4] = {0};
+    servo_get_pins(&s[0], &s[1], &s[2], &s[3]);
+    for (int i = 0; i < 4; i++) if (trig == s[i] || echo == s[i]) return DOG_PINS_USED_SERVO;
+    int a[3] = {0};
+    audio_get_pins(&a[0], &a[1], &a[2]);
+    for (int i = 0; i < 3; i++) if (trig == a[i] || echo == a[i]) return DOG_PINS_USED_AUDIO;
+    return DOG_PINS_SAVED;                      // passed
+}
+
+static void handle_pins(const uint8_t *mac, const dog_pins_packet_t &req) {
+    uint8_t result = DOG_PINS_CURRENT;
+    if (req.type == DOG_PKT_PINS_SET) {
+        result = check_pins(req.trig, req.echo);
+        if (result == DOG_PINS_SAVED && !sensor_set_pins(req.trig, req.echo)) result = DOG_PINS_NVS_FAIL;
+        ESP_LOGI(TAG, "sensor pins request: trig=%u echo=%u -> result %u",
+                 (unsigned)req.trig, (unsigned)req.echo, (unsigned)result);
+    }
+    if (!ensure_peer(mac)) return;
+    int trig = 0, echo = 0;
+    sensor_get_pins(&trig, &echo);
+    dog_pins_packet_t p = {};
+    p.magic[0] = 'W'; p.magic[1] = 'D';
+    p.type = DOG_PKT_PINS;
+    p.seq = req.seq;
+    p.trig = (uint8_t)trig;
+    p.echo = (uint8_t)echo;
+    p.result = result;
+    esp_err_t e = esp_now_send(mac, (const uint8_t *)&p, sizeof(p));
+    if (e != ESP_OK) ESP_LOGW(TAG, "pins reply: %s", esp_err_to_name(e));
 }
 
 // ---- gestures ------------------------------------------------------------------------------------------------
@@ -193,6 +263,10 @@ static void dog_task(void *arg) {
         if (got && it.pkt.type == DOG_PKT_DISCOVER) {
             ESP_LOGI(TAG, "DISCOVER from %02x:%02x:%02x:%02x:%02x:%02x", it.mac[0], it.mac[1], it.mac[2], it.mac[3], it.mac[4], it.mac[5]);
             send_status(it.mac, seq++);
+        } else if (got && (it.pkt.type == DOG_PKT_PINS_GET || it.pkt.type == DOG_PKT_PINS_SET)) {
+            dog_pins_packet_t req;
+            memcpy(&req, &it.pkt, sizeof(req));
+            handle_pins(it.mac, req);
         } else if (got && it.pkt.type == DOG_PKT_CTRL) {
             bool new_link = !have_ctrl || memcmp(ctrl_mac, it.mac, 6) != 0 || (now - last_ctrl_us) > 1000000;
             if (new_link) {
