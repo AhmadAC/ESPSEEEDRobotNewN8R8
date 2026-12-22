@@ -101,6 +101,20 @@ typedef struct __attribute__((packed)) {
     uint8_t result;     // PINS: DOG_PINS_*
 } dog_pins_packet_t;
 
+// Obstacle sensor sounds and threshold. The dog runs its own safety routine, so it has to know what the watch shows.
+//   SENSOR_SET  watch -> dog   "use and save these"
+//   SENSOR_ACK  dog -> watch   the same packet back (same seq) once stored
+#define DOG_PKT_SENSOR_SET      7
+#define DOG_PKT_SENSOR_ACK      8
+typedef struct __attribute__((packed)) {
+    uint8_t magic[2];   // 'W','D'
+    uint8_t type;       // DOG_PKT_SENSOR_*
+    uint8_t seq;
+    uint8_t trip_aud;   // 0 test tone, 1 bark, 2 mute
+    uint8_t clear_aud;
+    uint8_t thresh;     // cm
+} dog_sensor_packet_t;
+
 typedef struct {
     uint8_t mac[6];
     dog_packet_t pkt;
@@ -118,7 +132,8 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
     if (len < 3 || data[0] != 'W' || data[1] != 'D') return;
     bool normal = len == (int)sizeof(dog_packet_t) && (data[2] == DOG_PKT_DISCOVER || data[2] == DOG_PKT_CTRL);
     bool pins = len == (int)sizeof(dog_pins_packet_t) && (data[2] == DOG_PKT_PINS_GET || data[2] == DOG_PKT_PINS_SET);
-    if (!normal && !pins) return;
+    bool sens = len == (int)sizeof(dog_sensor_packet_t) && data[2] == DOG_PKT_SENSOR_SET;
+    if (!normal && !pins && !sens) return;
     rx_item_t it = {};
     memcpy(it.mac, info->src_addr, 6);
     memcpy(&it.pkt, data, len);                 // a pins packet only fills the first bytes
@@ -210,6 +225,22 @@ static void handle_pins(const uint8_t *mac, const dog_pins_packet_t &req) {
     if (e != ESP_OK) ESP_LOGW(TAG, "pins reply: %s", esp_err_to_name(e));
 }
 
+// ---- sensor sounds / threshold from the watch ------------------------------------------------------------------
+static void handle_sensor_set(const uint8_t *mac, dog_sensor_packet_t req) {
+    static const char *SOUND[3] = { "test_beep", "dog_bark", "none" };
+    if (req.trip_aud > 2 || req.clear_aud > 2 || req.thresh < 5 || req.thresh > 100) return;
+    if (strcmp(sensor_get_tripped_audio(), SOUND[req.trip_aud]) != 0 ||
+        strcmp(sensor_get_cleared_audio(), SOUND[req.clear_aud]) != 0) {
+        sensor_set_audio_actions(SOUND[req.trip_aud], SOUND[req.clear_aud]);      // saved in NVS
+    }
+    if (sensor_get_threshold() != req.thresh) sensor_set_threshold(req.thresh);   // saved in NVS
+    ESP_LOGI(TAG, "sensor settings from the watch: trip=%s clear=%s thresh=%u cm",
+             SOUND[req.trip_aud], SOUND[req.clear_aud], (unsigned)req.thresh);
+    if (!ensure_peer(mac)) return;
+    req.type = DOG_PKT_SENSOR_ACK;
+    esp_now_send(mac, (const uint8_t *)&req, sizeof(req));
+}
+
 // ---- gestures ------------------------------------------------------------------------------------------------
 static void run_gesture(uint8_t g) {
     switch (g) {
@@ -267,6 +298,10 @@ static void dog_task(void *arg) {
             dog_pins_packet_t req;
             memcpy(&req, &it.pkt, sizeof(req));
             handle_pins(it.mac, req);
+        } else if (got && it.pkt.type == DOG_PKT_SENSOR_SET) {
+            dog_sensor_packet_t req;
+            memcpy(&req, &it.pkt, sizeof(req));
+            handle_sensor_set(it.mac, req);
         } else if (got && it.pkt.type == DOG_PKT_CTRL) {
             bool new_link = !have_ctrl || memcmp(ctrl_mac, it.mac, 6) != 0 || (now - last_ctrl_us) > 1000000;
             if (new_link) {
